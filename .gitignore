@@ -1,0 +1,7 @@
+/bin/
+/Preview/
+**/obj/
+**/bin/
+.vs/
+*.user
+*.suo
