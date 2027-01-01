@@ -199,6 +199,7 @@ partial class KeyTap
         if (closing)
             return;
         closing = true;
+        if (startupCheck != null) startupCheck.Dispose();
         timer.Stop();
         Microsoft.Win32.SystemEvents.PowerModeChanged -= PowerChanged;
         Microsoft.Win32.SystemEvents.SessionSwitch -= SessionChanged;

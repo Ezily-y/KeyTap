@@ -76,6 +76,7 @@ class Tests
         Application.EnableVisualStyles();
         KeyTap.TestLoginLoad();
         RunLogTests.Run();
+        StartupTests.Run();
         Application.SetCompatibleTextRenderingDefault(false);
         KeyTap.CheckSourceEdges();
         Check(!DesktopGuard.Ordinary(null) && !DesktopGuard.Ordinary("Winlogon") && DesktopGuard.Ordinary("Default"));
@@ -445,13 +446,17 @@ class Tests
                 var startupDir = System.IO.Path.Combine(dir,"startup-" + onlyGame);
                 using (var paused = new KeyTap(startupDir,true))
                 {
+                    typeof(KeyTap).GetField("startupExpected",flags).SetValue(paused,true);
                     typeof(KeyTap).GetField("gameOnly",flags).SetValue(paused,onlyGame);
                     typeof(KeyTap).GetField("enabled",flags).SetValue(paused,false);
                     typeof(KeyTap).GetMethod("Save",flags).Invoke(paused,null);
                     paused.FlushSettings();
                 }
                 using (var loaded = new KeyTap(startupDir,true))
+                {
                     Check((bool)typeof(KeyTap).GetField("enabled",flags).GetValue(loaded) == onlyGame);
+                    Check((bool)typeof(KeyTap).GetField("startupExpected",flags).GetValue(loaded));
+                }
             }
             Console.WriteLine("Auto-arm, global pause, login lock/resume, manual pause, pointer edit and pending focus PASS");
             FontSamples(f, flags);

@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Xml.Linq;
 using System.Threading;
 using System.Windows.Forms;
 using System.Security.Principal;
@@ -15,7 +16,7 @@ static class Startup
     {
         get
         {
-            return WindowsIdentity.GetCurrent().Name;
+            using (var id = WindowsIdentity.GetCurrent()) return id.Name;
         }
     }
 
@@ -23,7 +24,7 @@ static class Startup
     {
         get
         {
-            return "FrostBell-" + WindowsIdentity.GetCurrent().User.Value;
+            using (var id = WindowsIdentity.GetCurrent()) return "FrostBell-" + id.User.Value;
         }
     }
 
@@ -34,49 +35,106 @@ static class Startup
         return service;
     }
 
-    internal static bool Enabled()
+    internal enum State { Missing, Disabled, Enabled, Conflict, Unavailable }
+
+    static bool CurrentUser(string value)
+    {
+        using (var id = WindowsIdentity.GetCurrent())
+            return string.Equals(value, id.Name, StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(value, id.User.Value, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Windows stores the principal as a SID and may keep the trigger as DOMAIN\user.
+    internal static State Inspect(string xml, bool enabled, string exe)
+    {
+        var task = XElement.Parse(xml);
+        XNamespace ns = task.Name.Namespace;
+        var actions = task.Elements(ns+"Actions").Elements().ToArray();
+        var triggers = task.Elements(ns+"Triggers").Elements().ToArray();
+        var principals = task.Elements(ns+"Principals").Elements().ToArray();
+        if (actions.Length != 1 || actions[0].Name != ns+"Exec" ||
+            !string.Equals((string)actions[0].Element(ns+"Command"), exe, StringComparison.OrdinalIgnoreCase) ||
+            (string)actions[0].Element(ns+"Arguments") != "--tray" ||
+            principals.Length != 1 || !CurrentUser((string)principals[0].Element(ns+"UserId")) ||
+            (string)principals[0].Element(ns+"LogonType") != "InteractiveToken" ||
+            (string)principals[0].Element(ns+"RunLevel") != "HighestAvailable" ||
+            triggers.Length != 1 || triggers[0].Name != ns+"LogonTrigger" ||
+            !CurrentUser((string)triggers[0].Element(ns+"UserId")))
+            return State.Conflict;
+        return enabled && ((bool?)triggers[0].Element(ns+"Enabled") ?? true) ? State.Enabled : State.Disabled;
+    }
+
+    internal static State Query(object folder, out object job)
+    {
+        job = null;
+        try { job = ((dynamic)folder).GetTask(TaskName); }
+        catch (Exception ex)
+        {
+            // Only GetTask's ERROR_FILE_NOT_FOUND means there is no task to update.
+            if (System.Runtime.InteropServices.Marshal.GetHRForException(ex) == unchecked((int)0x80070002))
+                return State.Missing;
+            throw;
+        }
+        return Inspect((string)((dynamic)job).Xml, (bool)((dynamic)job).Enabled, Application.ExecutablePath);
+    }
+
+    internal static State Read()
     {
         try
         {
-            dynamic job = Scheduler().GetFolder("\\").GetTask(TaskName);
-            return job.Enabled && ((string)job.Xml).IndexOf("<Command>" + System.Security.SecurityElement.Escape(Application.ExecutablePath) + "</Command>", StringComparison.OrdinalIgnoreCase) >= 0;
+            object job;
+            return Query((object)Scheduler().GetFolder("\\"), out job);
         }
-        catch
-        {
-            return false;
-        }
+        catch { return State.Unavailable; }
     }
 
     internal static void Set(bool on)
     {
-        dynamic service = Scheduler(), root = service.GetFolder("\\");
-        if (!on)
-        {
-            if (Enabled())
-                root.DeleteTask(TaskName, 0);
-            return;
-        }
-
-        if(!ReleaseGuard.ProtectedRuntime(Application.ExecutablePath))
+        if (on && !ReleaseGuard.ProtectedRuntime(Application.ExecutablePath))
             throw new UnauthorizedAccessException("程序目录可被普通用户修改，无法安全启用高权限自启动。");
-        dynamic task = service.NewTask(0);
+        dynamic service = Scheduler();
+        Apply((object)service.GetFolder("\\"), on, () => Definition((object)service));
+    }
+
+    internal static void Apply(object folder, bool on, Func<object> create)
+    {
+        object job;
+        var before = Query(folder, out job);
+        if (before == State.Conflict)
+            throw new InvalidOperationException("同名任务不匹配，未修改。");
+        var target = on ? State.Enabled : State.Disabled;
+        if (before == target || (!on && before == State.Missing)) return;
+        if (on)
+        {
+            // TASK_CREATE or TASK_UPDATE, never replace an unexpected new task.
+            ((dynamic)folder).RegisterTaskDefinition(TaskName, create(), before == State.Missing ? 2 : 4, User, null, 3);
+        }
+        else
+            ((dynamic)job).Enabled = false;
+        if (Query(folder, out job) != target)
+            throw new IOException("自启动变更未通过回读验证。");
+    }
+
+    internal static object Definition(object scheduler)
+    {
+        dynamic task = ((dynamic)scheduler).NewTask(0);
         task.RegistrationInfo.Description = "轻连按键 · 登录后在托盘运行，设置中可关闭。";
         task.Principal.UserId = User;
         task.Principal.LogonType = 3;
         task.Principal.RunLevel = 1;
+        task.Settings.StartWhenAvailable = true;
         task.Settings.DisallowStartIfOnBatteries = false;
         task.Settings.StopIfGoingOnBatteries = false;
         task.Settings.ExecutionTimeLimit = "PT0S";
         task.Settings.MultipleInstances = 2;
         dynamic trigger = task.Triggers.Create(9);
         trigger.UserId = User;
+        trigger.Delay = "PT8S";
         dynamic action = task.Actions.Create(0);
         action.Path = Application.ExecutablePath;
         action.WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory;
         action.Arguments = "--tray";
-        root.RegisterTaskDefinition(TaskName, task, 6, User, null, 3);
-        if (!Enabled())
-            throw new IOException("自启动未生效");
+        return task;
     }
 }
 
@@ -112,6 +170,39 @@ partial class KeyTap
         return menu;
     }
 
+    // Advisory only. The config flag never authorizes a task write.
+    bool startupExpected;
+    int startupRevision, checkingStartup;
+    Startup.State? lastStartupState;
+    System.Threading.Timer startupCheck;
+
+    void CheckStartup(object unused)
+    {
+        if (closing || Interlocked.Exchange(ref checkingStartup, 1) != 0) return;
+        try
+        {
+            int revision = Thread.VolatileRead(ref startupRevision);
+            var state = Startup.Read();
+            PostUI(delegate
+            {
+                if (revision != startupRevision || lastStartupState == state) return;
+                lastStartupState = state;
+                TraceEvent("startup-task-observed " + state);
+                if (state == Startup.State.Enabled)
+                {
+                    if (!startupExpected && !preserveBackup) dirty = true;
+                    startupExpected = true;
+                }
+                else if (startupExpected && (state == Startup.State.Missing || state == Startup.State.Conflict))
+                {
+                    string reason = state == Startup.State.Missing ? "找不到登录任务" : "登录任务与当前版本不匹配";
+                    tray.ShowBalloonTip(6000, "轻连按键 · 开机自启动", reason + "，请检查偏好设置。", ToolTipIcon.Warning);
+                }
+            });
+        }
+        finally { Interlocked.Exchange(ref checkingStartup, 0); }
+    }
+
     void SetupTray()
     {
         var menu = TrayMenu();
@@ -127,6 +218,9 @@ partial class KeyTap
             Visible = true
         };
         tray.DoubleClick += (s, e) => ShowMain();
+#if !PREVIEW
+        startupCheck = new System.Threading.Timer(CheckStartup, null, 0, 15 * 60 * 1000);
+#endif
         Resize += delegate
         {
             if (WindowState == FormWindowState.Minimized)

@@ -216,6 +216,7 @@ partial class KeyTap
                int.TryParse((string)root.Attribute("leaveMiB"),out low) && LoginLoad.Valid(high,low))
             { enterMiB=high; leaveMiB=low; }
             else { enterMiB=2560; leaveMiB=1900; }
+            startupExpected=string.Equals((string)root.Attribute("startupExpected"), "true", StringComparison.OrdinalIgnoreCase);
             enabled=arm;
             pinned=pin;
             configuredInterval=interval;
@@ -241,6 +242,7 @@ partial class KeyTap
         try
         {
             var root = new XElement("frostbell", new XAttribute("ms", configuredInterval), new XAttribute("selected", profile), new XAttribute("power", (int)powerKey), new XAttribute("next", (int)nextKey), new XAttribute("sound", sound), new XAttribute("gameOnly", gameOnly), new XAttribute("loginDetection", loginDetection), new XAttribute("enterMiB",enterMiB), new XAttribute("leaveMiB",leaveMiB), new XAttribute("enabled", enabled), new XAttribute("pin", pinned));
+            if (startupExpected) root.Add(new XAttribute("startupExpected", true));
             root.Add(overlayOptions.Xml());
             if (visibleKeys != null)
                 root.Add(new XElement("visible", Codes(visibleKeys)));

@@ -408,7 +408,9 @@ partial class KeyTap
         using (var f = Sheet("偏好设置", D(402), D(530)))
         {
             Keys a = powerKey, b = nextKey;
-            bool wasStart = !test && Startup.Enabled();
+            var startupState = test ? Startup.State.Missing : Startup.Read();
+            bool wasStart = startupState == Startup.State.Enabled;
+            bool canEditStart = startupState != Startup.State.Unavailable && startupState != Startup.State.Conflict;
             Line(f, "开启与暂停", 71, 38, true).Width = D(160);
             Line(f, "切换方案", 119, 38, true).Width = D(160);
             var msg = Line(f, "点击快捷键，再按下新组合。", 411, 44);
@@ -479,7 +481,10 @@ partial class KeyTap
             describeScope();
             scope.CheckedChanged += delegate { describeScope(); };
             Line(f, "操作提示音", 215, 38, true).Width = D(160);
-            Line(f, "开机自启动", 263, 38, true).Width = D(166);
+            string bootLabel = startupState == Startup.State.Unavailable ? "开机自启动 · 读取失败" :
+                startupState == Startup.State.Conflict ? "开机自启动 · 任务冲突" :
+                startupState == Startup.State.Missing && startupExpected ? "开机自启动 · 任务缺失" : "开机自启动";
+            Line(f, bootLabel, 263, 38, true).Width = D(270);
             Line(f, "登录检测 · 专用显存 (MiB)", 311, 38, true).Width = D(250);
             var login = new Switch(loginDetection)
             {
@@ -514,13 +519,17 @@ partial class KeyTap
             var boot = new Switch(wasStart)
             {
                 Bounds = Box(332, 270, 46, 27),
+                Enabled = canEditStart,
                 AccessibleName = "登录后启动并收至托盘"
             };
 #if PREVIEW
             boot.Enabled = false;
 #endif
             f.Controls.AddRange(new Control[] { audio, boot });
-            tips.SetToolTip(boot, "下次登录后自动收至托盘");
+            tips.SetToolTip(boot, "登录约 8 秒后收至托盘。关闭只禁用任务。");
+            boot.CheckedChanged += delegate {
+                msg.Text = boot.Checked ? "保存后，下次登录将自动启动并收至托盘。" : "保存后将禁用登录任务，保留任务定义。";
+            };
             var preview = new Timer
             {
                 Interval = 850
@@ -576,24 +585,29 @@ partial class KeyTap
                     return;
                 }
                 bool start = boot.Checked;
-                if (start != wasStart && !test)
+                if (start != wasStart && canEditStart && !test)
                 {
                     try
                     {
+                        TraceEvent(start ? "startup-task-request-enable" : "startup-task-request-disable");
                         Startup.Set(start);
-                        if (Startup.Enabled() != start)
-                            throw new InvalidOperationException();
+                        System.Threading.Interlocked.Increment(ref startupRevision);
+                        startupExpected = start;
+                        lastStartupState = null;
+                        TraceEvent(start ? "startup-task-verified-enabled" : "startup-task-verified-disabled");
                     }
                     catch(UnauthorizedAccessException)
                     {
+                        TraceEvent("startup-task-denied");
                         e.Cancel=true;
                         msg.Text="目录权限不安全或被拒绝，未更改自启动。";
                         return;
                     }
-                    catch
+                    catch (Exception error)
                     {
+                        TraceEvent("startup-task-failed " + error.GetType().Name);
                         e.Cancel = true;
-                        msg.Text = "Windows 未能更改自启动，请检查任务计划服务。";
+                        msg.Text = "自启动变更未确认，请重新打开设置核对。";
                         return;
                     }
                 }
